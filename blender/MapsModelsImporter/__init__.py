@@ -24,11 +24,11 @@
 bl_info = {
     "name": "Maps Models Importer",
     "author": "Elie Michel",
-    "version": (0, 7, 0),
-    "blender": (4, 1, 0),
+    "version": (0, 7, 8),
+    "blender": (5, 3, 0),
     "location": "File > Import > Google Maps Capture",
-    "description": "Import meshes from a Google Maps or Google Earth capture",
-    "warning": "",
+    "description": "Import meshes from Google Maps captures, including newer D3D11 layouts",
+    "warning": "Experimental support for current Google Maps D3D11 captures",
     "wiki_url": "",
     "category": "Import-Export",
 }

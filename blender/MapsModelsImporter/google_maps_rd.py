@@ -120,7 +120,7 @@ class CaptureScraper():
                         memval = 0
                         if member.type == rd.VarType.Float:
                             memval = member.value.f32v[:member.rows * member.columns]
-                        elif member.type == rd.VarType.SInt:
+                        elif member.type == getattr(rd.VarType, "Int", rd.VarType.SInt):
                             memval = member.value.s32v[:member.rows * member.columns]
                         else:
                             print("Unsupported type!")
@@ -129,7 +129,7 @@ class CaptureScraper():
                 else:
                     if var.type == rd.VarType.Float:
                         val = var.value.f32v[:var.rows * var.columns]
-                    elif var.type == rd.VarType.SInt:
+                    elif var.type == getattr(rd.VarType, "Int", rd.VarType.SInt):
                         val = var.value.s32v[:var.rows * var.columns]
                     else:
                         print("Unsupported type!")
@@ -140,7 +140,12 @@ class CaptureScraper():
 
     def hasUniform(self, draw, uniform):
         constants = self.getVertexShaderConstants(draw)
-        return '$Globals' in constants and uniform in constants['$Globals']
+        globals_block = constants.get('$Globals', {})
+        if uniform in globals_block:
+            return True
+        # A recent Google Maps D3D11 shader adds a leading 'u' to these names.
+        aliases = {"_w": "_uw", "_s": "_us"}
+        return aliases.get(uniform) in globals_block
 
     def extractRelevantCalls(self, drawcalls, _strategy=4):
         """List the drawcalls related to drawing the 3D meshes thank to a ad hoc heuristic
@@ -174,7 +179,7 @@ class CaptureScraper():
             while True:
                 skipped_drawcalls, new_min_drawcall = self.findDrawcallBatch(drawcalls[min_drawcall:], first_call, drawcall_prefix, last_call)
                 if not skipped_drawcalls or self.hasUniform(skipped_drawcalls[0], "_uMeshToWorldMatrix"):
-                    break # Found a good draw call
+                    break
                 min_drawcall += new_min_drawcall
         elif _strategy == 6:
             # Actually sometimes there's only one batch
@@ -273,11 +278,16 @@ class CaptureScraper():
         timer = Timer()
         drawcalls = self.consolidateEvents(controller.GetRootActions())
         profiling_counters['consolidateEvents'].add_sample(timer)
-        
+
+        # Recent Google Maps captures use a D3D11 vertex layout and nested
+        # ObjectUniforms constant buffers.  They are not compatible with the
+        # legacy $Globals-based batch detector below.
         timer = Timer()
         relevant_drawcalls, capture_type = self.extractRelevantCalls(drawcalls)
         profiling_counters['extractRelevantCalls'].add_sample(timer)
 
+        if not relevant_drawcalls:
+            sys.exit(22)
         print(f"Scraping capture from {capture_type}...")
 
         if MAX_BLOCKS <= 0:
@@ -331,6 +341,12 @@ class CaptureScraper():
                 "topology": 'TRIANGLE_STRIP' if state.GetPrimitiveTopology() == rd.Topology.TriangleStrip else 'TRIANGLES',
                 "type": capture_type
             }
+            if (capture_type == 'Google Maps' and len(attrs) >= 2
+                    and attrs[0].format.compType == rd.CompType.UNorm
+                    and attrs[0].format.compCount >= 3):
+                # Current D3D11 captures store positions as normalized bytes and
+                # UVs as normalized 16-bit values rather than raw integers.
+                constants["DrawCall"]["type"] = 'Google Maps Packed'
             with open("{}{:05d}-constants.bin".format(FILEPREFIX, drawcallId), 'wb') as file:
                 pickle.dump(constants, file)
 

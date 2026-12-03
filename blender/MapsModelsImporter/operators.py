@@ -66,15 +66,40 @@ class IMP_OP_GoogleMapsCapture(Operator, ImportHelper):
         return {'FINISHED'}
 
 
+class MMI_OT_calibrate(Operator):
+    """Scale the imported capture using a distance measured in the current scene"""
+    bl_idname = "object.mmi_calibrate_distance"
+    bl_label = "Maps: Calibrate Distance"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    measured: bpy.props.FloatProperty(name="Distance measured in Blender (m)", default=1, min=0.000001)
+    actual: bpy.props.FloatProperty(name="Actual distance (m)", default=1, min=0.000001)
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        group = context.active_object
+        while group and "mmi_placement" not in group:
+            group = group.parent
+        if group is None:
+            self.report({'ERROR'}, "Select an object from an imported capture.")
+            return {'CANCELLED'}
+        group.scale *= self.actual / self.measured
+        return {'FINISHED'}
+
+
 def menu_func_import(self, context):
     self.layout.operator(IMP_OP_GoogleMapsCapture.bl_idname, text="Google Maps Capture (.rdc)")
 
 
 def register():
+    bpy.utils.register_class(MMI_OT_calibrate)
     bpy.utils.register_class(IMP_OP_GoogleMapsCapture)
     bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
 
 
 def unregister():
+    bpy.utils.unregister_class(MMI_OT_calibrate)
     bpy.utils.unregister_class(IMP_OP_GoogleMapsCapture)
     bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
