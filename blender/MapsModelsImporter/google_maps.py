@@ -37,24 +37,7 @@ MSG_CONSOLE_DEBUG_OUTPUT = """\nPlease report to MapsModelsImporter developers p
 First turn on debug output by activating the "Debug Info"-checkbox under Edit > Preferences > Add-ons > MapsModelsImporter
 On Windows systems console log is accessible in Windows > Toggle System Console (right click to copy).
 On Linux systems you have to run Blender from the console to get the debug output"""
-MSG_INCORRECT_RDC = """Invalid RDC capture file. Please make sure that:
-1. You are using the recommended RenderDoc Version for this Add-on
-   - RenderDoc Version 1.5 - 1.9 for MapsModelsImporter <= 0.3.2
-   - RenderDoc Version = 1.10 for MapsModelsImporter >= 0.3.3 and <= 0.3.7
-   - RenderDoc Version 1.13 - 1.14 for MapsModelsImporter >= 0.4.0  and <= 0.4.2
-   - RenderDoc Version = 1.19 for MapsModelsImporter >= 0.5.0
-2. You are importing from Google Maps or Google Earth web
-3. You were MOVING in the 3D view while taking the capture (you can use the "Capture after delay"-button in RenderDoc).
-
-Before opening a new Issue on GitHub please download a working sample file to check if this works on your Computer.
-Please be patient. If there's no error message it might still be loading. 
-It can take a minute or two to load it and Blender will get unresponsive during this time.
-Find sample files here: https://github.com/eliemichel/MapsModelsImporter-samples
-
-If it works with a sample file you most probably shouldn't open a new issue on GitHub but figure out how to use RenderDoc.
-Find instructions about using RenderDoc by searching YouTube for "Capturing Google Maps with RenderDoc"
-
-If the sample file doesn't work:""" + MSG_CONSOLE_DEBUG_OUTPUT
+MSG_INCORRECT_RDC = "The capture reader could not process this frame." + MSG_CONSOLE_DEBUG_OUTPUT
 MSG_RDMODULE_NOT_FOUND = "Error: Can't find the RenderDoc Module." + MSG_CONSOLE_DEBUG_OUTPUT
 MSG_RDMODULE_IMPORT_ERROR = "Error: Failed to load the RenderDoc Module." + MSG_CONSOLE_DEBUG_OUTPUT
 MSG_UNKNOWN_ERROR = "Error: An unknown Error occurred!" + MSG_CONSOLE_DEBUG_OUTPUT
@@ -66,22 +49,21 @@ def captureToFiles(context, filepath, prefix, max_blocks, use_experimental):
     """Extract binary files and textures from a RenderDoc capture file.
     This spawns a standalone Python interpreter because renderdoc module cannot be loaded in embedded Python"""
     pref = getPreferences(context)
-    if bpy.app.version < (2,91,0):
-        blender_dir = os.path.dirname(sys.executable)
-        blender_version = ("{0}.{1}").format(*bpy.app.version)
-        python_home = os.path.join(blender_dir, blender_version, "python")
-        python = os.path.join(python_home, "bin", "python.exe" if sys.platform == "win32" else "python3.7m") # warning: hardcoded python version for non-windows might fail with Blender update
+    python = sys.executable
+    python_home = os.path.dirname(os.path.dirname(python))
+    env = os.environ.copy()
+    if sys.platform == "win32":
+        reader_dir = os.path.abspath(getBinaryDir())
+        python = os.path.join(reader_dir, "python.exe")
+        python_home = reader_dir
+        env.pop("PYTHONHOME", None)
+        env.pop("PYTHONPATH", None)
+        env["PATH"] = os.pathsep.join((reader_dir, os.path.join(os.environ["SystemRoot"], "System32")))
     else:
-        python = sys.executable
-        python_home = os.path.dirname(os.path.dirname(sys.executable))
-    os.environ["PYTHONHOME"] = python_home
-    os.environ["PYTHONPATH"] = os.environ.get("PYTHONPATH", "")
-    os.environ["PYTHONPATH"] += os.pathsep + os.path.abspath(getBinaryDir())
-    os.environ["PYTHONIOENCODING"] = "utf-8"
-    os.environ["PATH"] += os.pathsep + os.path.join(python_home, "bin")
+        env["PYTHONPATH"] = os.path.abspath(getBinaryDir())
     script_path = SCRIPT_PATH_EXP if use_experimental else SCRIPT_PATH
     try:
-        out = subprocess.check_output([python, script_path, filepath, prefix, str(max_blocks)], stderr=subprocess.STDOUT, text=True)
+        out = subprocess.check_output([python, script_path, filepath, prefix, str(max_blocks)], stderr=subprocess.STDOUT, env=env, encoding="utf-8", errors="replace")
         if pref.debug_info:
             print("google_maps_rd returned:")
             print(out)
@@ -93,6 +75,8 @@ def captureToFiles(context, filepath, prefix, max_blocks, use_experimental):
             print(f"\nExtra info:\n - python = {python}\n - python_home = {python_home}")
         if err.returncode == 20: #error codes 20 and 21 are defined in google_maps_rd.py
             ERROR_MESSAGE = MSG_RDMODULE_NOT_FOUND
+        elif err.returncode == 22:
+            ERROR_MESSAGE = "No compatible 3D mesh was found in this frame. Capture an oblique view with visible building facades."
         elif err.returncode == 21:
             ERROR_MESSAGE = MSG_RDMODULE_IMPORT_ERROR
         elif err.returncode == 1:
@@ -100,7 +84,7 @@ def captureToFiles(context, filepath, prefix, max_blocks, use_experimental):
             if pref.debug_info:
                 print(MSG_INCORRECT_RDC)
         else:
-            ERROR_MESSAGE = MSG_UNKNOWN_ERROR + "\nReturncode: " + err.returncode
+            ERROR_MESSAGE = f"{MSG_UNKNOWN_ERROR}\nReturn code: {err.returncode}"
         raise MapsModelsImportError(ERROR_MESSAGE)
 
 # -----------------------------------------------------------------------------
@@ -126,15 +110,34 @@ def extractUniforms(constants, refMatrix):
     The reference matrix is used to cancel the view part of teh modelview matrix
     """
 
+    # Current D3D11 Google Maps captures expose nested ObjectUniforms rather
+    # than the legacy flat $Globals block.
+    if "Modern" in constants:
+        matrix = makeMatrix(constants["Modern"]["matrix"])
+        uvOffsetScale = [0, 0, 1, 1]
+        if refMatrix is None:
+            # Current D3D11 object matrices use Y-up. Convert that to Blender's Z-up.
+            refMatrix = Matrix.Rotation(pi/2, 4, 'X') @ matrix.inverted()
+        matrix = refMatrix @ matrix
+        return uvOffsetScale, matrix, refMatrix
+
     # Extract constants, which have different names depending on the browser/GPU driver
-    globUniforms = constants['$Globals']
+    globUniforms = constants.get('$Globals')
+    if globUniforms is None:
+        # D3D11 captures contain non-map draws with no legacy globals block.
+        # They are expected inside a capture, so skip them instead of aborting.
+        print("Skipping draw call: no $Globals block or supported modern matrix")
+        return None, None, refMatrix
     postMatrix = None
-    if '_w' in globUniforms and '_s' in globUniforms:
-        [ou, ov, su, sv] = globUniforms['_w']
+    if ('_w' in globUniforms or '_uw' in globUniforms) and ('_s' in globUniforms or '_us' in globUniforms):
+        # Some current D3D11 Google Maps captures prefix these uniforms with 'u'.
+        w_name = '_w' if '_w' in globUniforms else '_uw'
+        s_name = '_s' if '_s' in globUniforms else '_us'
+        [ou, ov, su, sv] = globUniforms[w_name]
         ov -= 1.0 / sv
         sv = -sv
         uvOffsetScale = [ou, ov, su, sv]
-        matrix = makeMatrix(globUniforms['_s'])
+        matrix = makeMatrix(globUniforms[s_name])
     elif 'webgl_fa7f624db8ab37d1' in globUniforms and 'webgl_3c7b7f37a9bd4c1d' in globUniforms:
         uvOffsetScale = globUniforms['webgl_fa7f624db8ab37d1']
         matrix = makeMatrix(globUniforms['webgl_3c7b7f37a9bd4c1d'])
@@ -171,13 +174,8 @@ def extractUniforms(constants, refMatrix):
             ) @ Matrix.Scale(500, 4)
         """
     else:
-        if refMatrix is None:
-            print("globUniforms:")
-            for k, v in globUniforms.items():
-                print("  {}: {}".format(k, v))
-            raise MapsModelsImportError(MSG_INCORRECT_RDC)
-        else:
-            return None, None, None
+        print("Skipping draw call: no recognized Google Maps transform uniforms")
+        return None, None, refMatrix
     
     if refMatrix is None:
         # Rotate around Y because Google Maps uses X as up axis
@@ -255,6 +253,58 @@ def loadData(prefix, drawcall_id):
 
 # -----------------------------------------------------------------------------
 
+def earth_transform(scene, raw):
+    # Keep the subtraction of Earth-sized coordinates in double precision.
+    m = np.asarray(raw, dtype=np.float64).reshape(4, 4).T
+    location = m[:3, 3]
+    if not (6e6 < np.linalg.norm(location) < 7e6):
+        raise MapsModelsImportError("Unrecognized Earth transform")
+    key = "mmi_earth_origin_m"
+    if key not in scene:
+        scene[key] = location.tolist()
+    origin = np.array(scene[key], dtype=np.float64)
+    up = origin / np.linalg.norm(origin)
+    east = np.cross([0., 0., 1.], up)
+    east /= np.linalg.norm(east)
+    basis = np.stack([east, np.cross(up, east), up])
+    m[:3, 3] -= origin
+    m[:3, :] = basis @ m[:3, :] / scene.unit_settings.scale_length
+    return Matrix(m.tolist())
+
+
+def local_metric_factor(matrices):
+    # The clip W gradient gives camera-depth units per quantized mesh step.
+    # Confirm those units against the changing radial axes of nearby Earth tiles.
+    if len(matrices) < 8:
+        return None
+    clip = np.asarray(matrices, dtype=np.float64).reshape(-1, 4, 4).transpose(0, 2, 1)
+    if not np.isfinite(clip).all():
+        return None
+    try:
+        relative = np.linalg.inv(clip[0]) @ clip
+    except np.linalg.LinAlgError:
+        return None
+    step = np.linalg.norm(clip[0, 3, :3])
+    if step <= 0 or np.any(np.abs(relative[:, 0, 0]) < 1e-8):
+        return None
+    for axis in (1, 2):
+        offset = relative[:, axis, 3]
+        tilt = relative[:, axis, 0] / relative[:, 0, 0]
+        if np.ptp(offset) * step < 20 or np.ptp(tilt) == 0:
+            return None
+        slope = np.polyfit(offset, tilt, 1)[0]
+        if np.corrcoef(offset, tilt)[0, 1] < 0.98 or abs(slope * 6371000 / step - 1) > 0.10:
+            return None
+    return float(step)
+
+
+def hide_relationship_lines(screen):
+    if screen:
+        for area in screen.areas:
+            if area.type == 'VIEW_3D':
+                area.spaces.active.overlay.show_relationship_lines = False
+
+
 def filesToBlender(context, prefix, max_blocks=200, use_experimental=False, globalScale=1.0/256.0):
     """Import data from the files extracted by captureToFiles"""
     # Get reference matrix
@@ -264,6 +314,9 @@ def filesToBlender(context, prefix, max_blocks=200, use_experimental=False, glob
         # If no specific bound, max block is the number of .bin files in the directory
         max_blocks = len([file for file in os.listdir(os.path.dirname(prefix)) if file.endswith(".bin")])
 
+    group = None
+    local_clips = []
+    all_local_packed = True
     drawcall_id = 0
     while drawcall_id < max_blocks:
         if not os.path.isfile("{}{:05d}-indices.bin".format(prefix, drawcall_id)):
@@ -288,7 +341,7 @@ def filesToBlender(context, prefix, max_blocks=200, use_experimental=False, glob
         # Make triangles from triangle strip index buffer
         n = len(indices)
         if constants["DrawCall"]["topology"] == 'TRIANGLE_STRIP':
-            tris = [ [ indices[i+j] for j in [[0,1,2],[0,2,1]][i%2] ] for i in range(n - 3)]
+            tris = [ [ indices[i+j] for j in [[0,1,2],[0,2,1]][i%2] ] for i in range(n - 2)]
             tris = [ t for t in tris if t[0] != t[1] and t[0] != t[2] and t[1] != t[2] ]
         else:
             tris = [ [ indices[3*i+j] for j in range(3) ] for i in range(n//3) ]
@@ -296,7 +349,7 @@ def filesToBlender(context, prefix, max_blocks=200, use_experimental=False, glob
         if len(indices) == 0:
             continue
 
-        if constants["DrawCall"]["type"] == 'Google Maps':
+        if constants["DrawCall"]["type"] in ('Google Maps', 'Google Maps Packed'):
             verts = positions[:,:3] * 256.0 # [ [ p[0] * 256.0, p[1] * 256.0, p[2] * 256.0 ] for p in positions ]
         elif constants["DrawCall"]["type"] == 'Mapy CZ':
             raw_verts = positions[:,:3]
@@ -333,6 +386,10 @@ def filesToBlender(context, prefix, max_blocks=200, use_experimental=False, glob
         if constants["DrawCall"]["type"] == 'Google Maps':
             #uvs = [ [ (floor(u * 65535.0 + 0.5) + ou) * su, (floor(v * 65535.0 + 0.5) + ov) * sv ] for u, v in uvs ]
             uvs = (uvs * 65535.0 + 0.5 + np.array([ou, ov])) * np.array([su, sv])
+        elif constants["DrawCall"]["type"] == 'Google Maps Packed':
+            uvs = (np.rint(uvs[:,:2] * 65535.0) + np.array([ou, ov])) * np.array([su, sv])
+        elif constants["DrawCall"]["type"] == 'Google Maps Modern':
+            uvs = uvs[:,:2]
         else:
             #uvs = [ [ (u + ou) * su, (v + ov) * sv ] for u, v in uvs ]
             uvs = (uvs + np.array([ou, ov])) * np.array([su, sv])
@@ -340,16 +397,47 @@ def filesToBlender(context, prefix, max_blocks=200, use_experimental=False, glob
         profiling_counters["processData"].add_sample(timer)
 
 
+        if constants.get("$Globals", {}).get("_uu") is not None and constants["DrawCall"]["type"] in ("Google Maps", "Google Maps Packed"):
+            verts = np.rint(positions[:,:3] * 255.0)
+
         mesh_name = "BuildingMesh-{:05d}".format(drawcall_id)
         timer = Timer()
         obj = addMesh(context, mesh_name, verts, tris, uvs)
         profiling_counters["addMesh"].add_sample(timer)
-        obj.matrix_world = matrix * globalScale
+        packed = constants["DrawCall"]["type"] in ("Google Maps", "Google Maps Packed")
+        earth = constants.get("$Globals", {}).get("_uu") if packed else None
+        uniforms = constants.get("$Globals", {})
+        clip = uniforms.get("_us", uniforms.get("_s"))
+        if packed and earth is None and clip is not None and len(clip) == 16:
+            local_clips.append(clip)
+        else:
+            all_local_packed = False
+        if group is None:
+            group = bpy.data.objects.new(os.path.basename(prefix).rstrip("-"), None)
+            context.collection.objects.link(group)
+            group["mmi_placement"] = "Earth (meters)" if earth is not None else "Local"
+        if earth is not None:
+            transform = earth_transform(context.scene, earth)
+        else:
+            transform = matrix * globalScale
+            if packed:
+                transform = Matrix.Rotation(-pi / 2, 4, 'Z') @ transform
+        obj.parent = group
+        obj.matrix_world = transform
 
         mat_name = "BuildingMat-{:05d}".format(drawcall_id)
         addImageMaterial(mat_name, obj, img)
 
         drawcall_id += 1
+
+    if group is not None:
+        if all_local_packed and globalScale > 0:
+            step = local_metric_factor(local_clips)
+            if step is not None:
+                factor = step / (globalScale * context.scene.unit_settings.scale_length)
+                group.scale = (factor,) * 3
+                group["mmi_placement"] = "Local (estimated meters)"
+        hide_relationship_lines(context.screen)
 
     # Save reference matrix
     if refMatrix:
